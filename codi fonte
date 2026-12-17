@@ -1,0 +1,1636 @@
+import React, { useState, useEffect } from 'react';
+import {
+  StyleSheet,
+  Text,
+  View,
+  TextInput,
+  TouchableOpacity,
+  Image,
+  ScrollView,
+  Alert,
+  ActivityIndicator,
+  Platform,
+  SafeAreaView,
+  Modal,
+} from 'react-native';
+import * as LocalAuthentication from 'expo-local-authentication';
+import * as ImagePicker from 'expo-image-picker';
+import * as Location from 'expo-location';
+import * as Sharing from 'expo-sharing';
+import * as Print from 'expo-print';
+import * as Haptics from 'expo-haptics';
+import {
+  useAudioRecorder,
+  useAudioPlayer,
+  useAudioPlayerStatus,
+  AudioModule,
+  RecordingPresets,
+  setAudioModeAsync,
+} from 'expo-audio';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+
+const STORAGE_RECORDS_KEY = '@rotina_ufra_registros_v2';
+const STORAGE_PASSWORD_KEY = '@rotina_ufra_senha';
+
+function AudioPlayerBox({ uri, label = 'Áudio da descrição' }) {
+  const player = useAudioPlayer(uri ? { uri } : null);
+  const status = useAudioPlayerStatus(player);
+
+  if (!uri) {
+    return null;
+  }
+
+  const togglePlay = () => {
+    try {
+      if (status.playing) {
+        player.pause();
+      } else {
+        if (status.duration > 0 && status.currentTime >= status.duration - 0.15) {
+          player.seekTo(0);
+        }
+        player.play();
+      }
+    } catch (error) {
+      Alert.alert('Erro', 'Não foi possível reproduzir o áudio.');
+    }
+  };
+
+  return (
+    <View style={styles.audioBox}>
+      <TouchableOpacity style={styles.playButton} onPress={togglePlay}>
+        <Text style={styles.playButtonText}>{status.playing ? 'Pausar' : 'Ouvir'}</Text>
+      </TouchableOpacity>
+      <View style={styles.audioInfo}>
+        <Text style={styles.audioLabel}>{label}</Text>
+        <Text style={styles.audioMeta}>
+          {Math.floor(status.currentTime || 0)}s / {Math.floor(status.duration || 0)}s
+        </Text>
+      </View>
+    </View>
+  );
+}
+
+export default function App() {
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [savedPassword, setSavedPassword] = useState(null);
+  const [passwordInput, setPasswordInput] = useState('');
+  const [isSettingPassword, setIsSettingPassword] = useState(false);
+  const [biometricAvailable, setBiometricAvailable] = useState(false);
+
+  // Modais auxiliares
+  const [changePasswordModalVisible, setChangePasswordModalVisible] = useState(false);
+  const [currentPasswordInput, setCurrentPasswordInput] = useState('');
+  const [newPasswordInput, setNewPasswordInput] = useState('');
+  const [aboutModalVisible, setAboutModalVisible] = useState(false);
+  const [expandedPhotoUri, setExpandedPhotoUri] = useState(null);
+
+  // Formulário de novo registro
+  const [photoUri, setPhotoUri] = useState(null);
+  const [descriptionAudioUri, setDescriptionAudioUri] = useState(null);
+  const [isRecordingDesc, setIsRecordingDesc] = useState(false);
+  const [locationData, setLocationData] = useState(null);
+  const [loadingLocation, setLoadingLocation] = useState(false);
+  const [finalNotes, setFinalNotes] = useState('');
+  const [exportingKey, setExportingKey] = useState(null);
+
+  // Edição de registro salvo
+  const [editingRecord, setEditingRecord] = useState(null);
+  const [editFinalNotes, setEditFinalNotes] = useState('');
+  const [editAudioUri, setEditAudioUri] = useState(null);
+  const [isRecordingEdit, setIsRecordingEdit] = useState(false);
+
+  // Lista e ordenação
+  const [records, setRecords] = useState([]);
+  const [sortOrder, setSortOrder] = useState('desc');
+
+  const descRecorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+  const editRecorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+
+  useEffect(() => {
+    initializeApp();
+  }, []);
+
+  const initializeApp = async () => {
+    try {
+      const storedPass = await AsyncStorage.getItem(STORAGE_PASSWORD_KEY);
+      if (storedPass) {
+        setSavedPassword(storedPass);
+      } else {
+        setIsSettingPassword(true);
+      }
+
+      const storedRecords = await AsyncStorage.getItem(STORAGE_RECORDS_KEY);
+      if (storedRecords) {
+        setRecords(JSON.parse(storedRecords));
+      }
+
+      const hasHardware = await LocalAuthentication.hasHardwareAsync();
+      const isEnrolled = await LocalAuthentication.isEnrolledAsync();
+      const canUseBiometrics = hasHardware && isEnrolled;
+      setBiometricAvailable(canUseBiometrics);
+
+      if (canUseBiometrics && storedPass) {
+        handleBiometricAuth();
+      }
+    } catch (error) {
+      console.log('Erro ao inicializar:', error);
+    }
+  };
+
+  // --- AUTENTICAÇÃO E SENHA ---
+
+  const handleBiometricAuth = async () => {
+    try {
+      const result = await LocalAuthentication.authenticateAsync({
+        promptMessage: 'Desbloquear Rotina na UFRA',
+        fallbackLabel: 'Usar senha do app',
+        cancelLabel: 'Cancelar',
+      });
+
+      if (result.success) {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        setIsAuthenticated(true);
+      }
+    } catch (error) {
+      Alert.alert('Aviso', 'Não foi possível usar a biometria. Use a sua senha.');
+    }
+  };
+
+  const handlePasswordSubmit = async () => {
+    if (passwordInput.trim().length < 4) {
+      Alert.alert('Senha curta', 'Digite pelo menos 4 letras ou dígitos.');
+      return;
+    }
+
+    if (isSettingPassword) {
+      await AsyncStorage.setItem(STORAGE_PASSWORD_KEY, passwordInput.trim());
+      setSavedPassword(passwordInput.trim());
+      setIsSettingPassword(false);
+      setPasswordInput('');
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setIsAuthenticated(true);
+      Alert.alert('Senha salva', 'A sua senha foi configurada com sucesso.');
+    } else if (passwordInput.trim() === savedPassword) {
+      setPasswordInput('');
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setIsAuthenticated(true);
+    } else {
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+      Alert.alert('Acesso negado', 'Senha incorreta. Tente novamente.');
+    }
+  };
+
+  const handleResetPasswordFromLogin = () => {
+    Alert.alert(
+      'Redefinir senha',
+      'Deseja apagar a senha atual e criar uma nova senha local?',
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: 'Redefinir',
+          style: 'destructive',
+          onPress: async () => {
+            await AsyncStorage.removeItem(STORAGE_PASSWORD_KEY);
+            setSavedPassword(null);
+            setPasswordInput('');
+            setIsSettingPassword(true);
+            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+          },
+        },
+      ]
+    );
+  };
+
+  const handleSaveChangedPassword = async () => {
+    if (savedPassword && currentPasswordInput.trim() !== savedPassword) {
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+      Alert.alert('Senha atual incorreta', 'Confirme a sua senha atual para alterar.');
+      return;
+    }
+
+    if (newPasswordInput.trim().length < 4) {
+      Alert.alert('Nova senha curta', 'A nova senha deve ter pelo menos 4 letras ou dígitos.');
+      return;
+    }
+
+    await AsyncStorage.setItem(STORAGE_PASSWORD_KEY, newPasswordInput.trim());
+    setSavedPassword(newPasswordInput.trim());
+    setCurrentPasswordInput('');
+    setNewPasswordInput('');
+    setChangePasswordModalVisible(false);
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    Alert.alert('Senha alterada', 'A sua nova senha já está ativa.');
+  };
+
+  const handleLockApp = () => {
+    setIsAuthenticated(false);
+    setPasswordInput('');
+  };
+
+  // --- GRAVAÇÃO DE VOZ NA DESCRIÇÃO ---
+
+  const ensureMicrophoneReady = async () => {
+    const permission = await AudioModule.requestRecordingPermissionsAsync();
+    if (!permission.granted) {
+      Alert.alert('Permissão necessária', 'Permita o acesso ao microfone para gravar a descrição.');
+      return false;
+    }
+    await setAudioModeAsync({
+      playsInSilentMode: true,
+      allowsRecording: true,
+    });
+    return true;
+  };
+
+  const handleToggleDescRecording = async () => {
+    try {
+      if (!isRecordingDesc) {
+        const ok = await ensureMicrophoneReady();
+        if (!ok) return;
+        await descRecorder.prepareToRecordAsync();
+        descRecorder.record();
+        setIsRecordingDesc(true);
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      } else {
+        await descRecorder.stop();
+        await setAudioModeAsync({
+          playsInSilentMode: true,
+          allowsRecording: false,
+        });
+        setIsRecordingDesc(false);
+        if (descRecorder.uri) {
+          setDescriptionAudioUri(descRecorder.uri);
+        }
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      }
+    } catch (error) {
+      setIsRecordingDesc(false);
+      Alert.alert('Erro no áudio', 'Não foi possível gravar ou parar a gravação de voz.');
+    }
+  };
+
+  const handleToggleEditRecording = async () => {
+    try {
+      if (!isRecordingEdit) {
+        const ok = await ensureMicrophoneReady();
+        if (!ok) return;
+        await editRecorder.prepareToRecordAsync();
+        editRecorder.record();
+        setIsRecordingEdit(true);
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      } else {
+        await editRecorder.stop();
+        await setAudioModeAsync({
+          playsInSilentMode: true,
+          allowsRecording: false,
+        });
+        setIsRecordingEdit(false);
+        if (editRecorder.uri) {
+          setEditAudioUri(editRecorder.uri);
+        }
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      }
+    } catch (error) {
+      setIsRecordingEdit(false);
+      Alert.alert('Erro no áudio', 'Não foi possível gravar o novo áudio.');
+    }
+  };
+
+  // --- CÂMERA E GALERIA ---
+
+  const handleTakePhoto = async () => {
+    const { status } = await ImagePicker.requestCameraPermissionsAsync();
+    if (status !== 'granted') {
+      Alert.alert('Permissão necessária', 'Permita o acesso à câmara para tirar fotos.');
+      return;
+    }
+
+    const result = await ImagePicker.launchCameraAsync({
+      mediaTypes: ['images'],
+      allowsEditing: true,
+      aspect: [4, 3],
+      quality: 0.7,
+    });
+
+    if (!result.canceled && result.assets && result.assets.length > 0) {
+      setPhotoUri(result.assets[0].uri);
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    }
+  };
+
+  const handlePickFromGallery = async () => {
+    const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (status !== 'granted') {
+      Alert.alert('Permissão necessária', 'Permita o acesso à galeria para escolher uma foto.');
+      return;
+    }
+
+    const result = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ['images'],
+      allowsEditing: true,
+      aspect: [4, 3],
+      quality: 0.7,
+    });
+
+    if (!result.canceled && result.assets && result.assets.length > 0) {
+      setPhotoUri(result.assets[0].uri);
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    }
+  };
+
+  // --- LOCALIZAÇÃO ---
+
+  const handleGetLocation = async () => {
+    setLoadingLocation(true);
+    try {
+      const { status } = await Location.requestForegroundPermissionsAsync();
+      if (status !== 'granted') {
+        Alert.alert('Permissão necessária', 'Permita o acesso à localização.');
+        setLoadingLocation(false);
+        return;
+      }
+
+      const currentPosition = await Location.getCurrentPositionAsync({
+        accuracy: Location.Accuracy.High,
+      });
+
+      const { latitude, longitude } = currentPosition.coords;
+      let addressText = 'Endereço não identificado';
+
+      const geocode = await Location.reverseGeocodeAsync({ latitude, longitude });
+      if (geocode && geocode.length > 0) {
+        const place = geocode[0];
+        const parts = [
+          place.street || place.name,
+          place.district || place.subregion,
+          place.city,
+          place.region,
+        ].filter(Boolean);
+        if (parts.length > 0) {
+          addressText = parts.join(', ');
+        }
+      }
+
+      setLocationData({
+        latitude: latitude.toFixed(6),
+        longitude: longitude.toFixed(6),
+        address: addressText,
+      });
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    } catch (error) {
+      Alert.alert('Erro', 'Não foi possível obter a localização atual.');
+    } finally {
+      setLoadingLocation(false);
+    }
+  };
+
+  // --- SALVAR, EDITAR, EXPORTAR EM PDF E EXCLUIR ---
+
+  const persistRecords = async (nextRecords) => {
+    setRecords(nextRecords);
+    await AsyncStorage.setItem(STORAGE_RECORDS_KEY, JSON.stringify(nextRecords));
+  };
+
+  const handleSaveRecord = async () => {
+    if (isRecordingDesc) {
+      Alert.alert('Gravação em andamento', 'Pare a gravação de voz antes de salvar.');
+      return;
+    }
+
+    if (!photoUri && !descriptionAudioUri && !finalNotes.trim()) {
+      Alert.alert(
+        'Registro vazio',
+        'Adicione foto, grave a voz da descrição ou escreva a consideração final.'
+      );
+      return;
+    }
+
+    const now = new Date();
+    const formattedDate = `${now.toLocaleDateString('pt-BR')} às ${now.toLocaleTimeString('pt-BR', {
+      hour: '2-digit',
+      minute: '2-digit',
+    })}`;
+
+    const newRecord = {
+      id: Date.now().toString(),
+      timestamp: Date.now(),
+      createdAt: formattedDate,
+      photoUri,
+      descriptionAudioUri,
+      location: locationData,
+      finalNotes: finalNotes.trim() || 'Sem considerações finais',
+    };
+
+    await persistRecords([newRecord, ...records]);
+
+    setPhotoUri(null);
+    setDescriptionAudioUri(null);
+    setLocationData(null);
+    setFinalNotes('');
+
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    Alert.alert('Salvo!', 'Registro adicionado aos arquivos salvos.');
+  };
+
+  const openEditModal = (item) => {
+    setEditingRecord(item);
+    setEditAudioUri(item.descriptionAudioUri || null);
+    setEditFinalNotes(item.finalNotes === 'Sem considerações finais' ? '' : item.finalNotes);
+  };
+
+  const handleSaveEditedRecord = async () => {
+    if (!editingRecord) return;
+    if (isRecordingEdit) {
+      Alert.alert('Gravação em andamento', 'Pare a gravação de voz antes de salvar a edição.');
+      return;
+    }
+
+    const updated = records.map((item) =>
+      item.id === editingRecord.id
+        ? {
+            ...item,
+            descriptionAudioUri: editAudioUri,
+            finalNotes: editFinalNotes.trim() || 'Sem considerações finais',
+          }
+        : item
+    );
+
+    await persistRecords(updated);
+    setEditingRecord(null);
+    setEditAudioUri(null);
+    setEditFinalNotes('');
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    Alert.alert('Atualizado', 'As alterações do arquivo foram salvas.');
+  };
+
+  const escapeHtml = (value = '') =>
+    String(value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+
+  const buildSingleRecordSectionHtml = (item, index = null) => {
+    const mapsLink = item.location
+      ? `https://www.google.com/maps?q=${item.location.latitude},${item.location.longitude}`
+      : null;
+
+    const photoHtml = item.photoUri
+      ? `<div class="block">
+           <div class="label">Foto do Local</div>
+           <img src="${escapeHtml(item.photoUri)}" class="photo" />
+         </div>`
+      : `<div class="block"><div class="label">Foto do Local</div><p>Nenhuma foto anexada.</p></div>`;
+
+    const audioText = item.descriptionAudioUri
+      ? 'Descrição gravada em áudio no aplicativo (voz).'
+      : 'Nenhuma gravação de voz na descrição.';
+
+    const locationHtml = item.location
+      ? `<p><strong>Endereço:</strong> ${escapeHtml(item.location.address)}</p>
+         <p><strong>Coordenadas:</strong> Lat ${escapeHtml(item.location.latitude)}, Lon ${escapeHtml(
+           item.location.longitude
+         )}</p>
+         <p><strong>Mapa:</strong> <a href="${escapeHtml(mapsLink)}">${escapeHtml(mapsLink)}</a></p>`
+      : `<p>Localização não registrada.</p>`;
+
+    const headingTitle =
+      index !== null
+        ? `Registro #${index + 1} — ${escapeHtml(item.createdAt)}`
+        : `Rotina na UFRA — ${escapeHtml(item.createdAt)}`;
+
+    return `
+      <section class="record-page">
+        <div class="header">
+          <h2 class="title">${headingTitle}</h2>
+          <div class="subtitle">Diário de Campo Digital</div>
+        </div>
+        ${photoHtml}
+        <div class="block">
+          <div class="label">Descrição (Voz)</div>
+          <p>${escapeHtml(audioText)}</p>
+        </div>
+        <div class="block">
+          <div class="label">Localização</div>
+          ${locationHtml}
+        </div>
+        <div class="block">
+          <div class="label">Consideração Final</div>
+          <p>${escapeHtml(item.finalNotes)}</p>
+        </div>
+      </section>
+    `;
+  };
+
+  const wrapReportHtml = (bodyContent, docTitle) => `
+    <!DOCTYPE html>
+    <html lang="pt-BR">
+    <head>
+      <meta charset="utf-8" />
+      <title>${escapeHtml(docTitle)}</title>
+      <style>
+        body { font-family: Arial, sans-serif; padding: 24px; color: #1f2937; margin: 0; }
+        .record-page { page-break-after: always; break-after: page; margin-bottom: 24px; }
+        .record-page:last-child { page-break-after: auto; break-after: auto; margin-bottom: 0; }
+        .header { border-bottom: 3px solid #1B5E20; padding-bottom: 10px; margin-bottom: 16px; }
+        .title { color: #1B5E20; font-size: 20px; margin: 0; }
+        .subtitle { color: #4b5563; font-size: 12px; margin-top: 4px; }
+        .block { margin-bottom: 14px; padding: 12px; background: #f9fafb; border-radius: 8px; border: 1px solid #e5e7eb; }
+        .label { font-weight: bold; color: #1B5E20; font-size: 12px; text-transform: uppercase; margin-bottom: 6px; }
+        .photo { max-width: 100%; max-height: 300px; border-radius: 8px; object-fit: contain; display: block; }
+        p { margin: 4px 0; line-height: 1.5; font-size: 14px; }
+      </style>
+    </head>
+    <body>
+      ${bodyContent}
+    </body>
+    </html>
+  `;
+
+  const openIsolatedWebPrint = (html, docTitle) => {
+    if (Platform.OS !== 'web' || typeof window === 'undefined') {
+      return false;
+    }
+
+    const printWindow = window.open('', '_blank', 'width=820,height=900');
+    if (!printWindow) {
+      Alert.alert(
+        'Pop-up bloqueado',
+        'Permita pop-ups no navegador para exportar apenas o conteúdo selecionado.'
+      );
+      return true;
+    }
+
+    printWindow.document.open();
+    printWindow.document.write(html);
+    printWindow.document.close();
+    printWindow.document.title = docTitle;
+
+    const triggerPrint = () => {
+      try {
+        printWindow.focus();
+        printWindow.print();
+      } catch (e) {
+        Alert.alert('Erro', 'Não foi possível abrir a janela de impressão.');
+      }
+    };
+
+    const imgs = printWindow.document.images;
+    if (!imgs || imgs.length === 0) {
+      setTimeout(triggerPrint, 150);
+    } else {
+      let loaded = 0;
+      const total = imgs.length;
+      const done = () => {
+        loaded += 1;
+        if (loaded >= total) {
+          setTimeout(triggerPrint, 150);
+        }
+      };
+      for (let i = 0; i < total; i += 1) {
+        if (imgs[i].complete) {
+          done();
+        } else {
+          imgs[i].addEventListener('load', done, { once: true });
+          imgs[i].addEventListener('error', done, { once: true });
+        }
+      }
+      setTimeout(triggerPrint, 1200);
+    }
+
+    return true;
+  };
+
+  const handleExportSinglePdf = async (item) => {
+    const key = `single_${item.id}`;
+    setExportingKey(key);
+    try {
+      const html = wrapReportHtml(
+        buildSingleRecordSectionHtml(item, null),
+        `Rotina na UFRA - ${item.createdAt}`
+      );
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+
+      if (openIsolatedWebPrint(html, `Rotina na UFRA - ${item.createdAt}`)) {
+        return;
+      }
+
+      const { uri } = await Print.printToFileAsync({ html });
+      if (await Sharing.isAvailableAsync()) {
+        await Sharing.shareAsync(uri, {
+          mimeType: 'application/pdf',
+          UTI: 'com.adobe.pdf',
+          dialogTitle: 'Exportar registro em PDF',
+        });
+      } else {
+        Alert.alert('PDF gerado', `Arquivo salvo em: ${uri}`);
+      }
+    } catch (error) {
+      Alert.alert('Erro ao gerar PDF', 'Não foi possível exportar o registro em PDF.');
+    } finally {
+      setExportingKey(null);
+    }
+  };
+
+  const handleExportAllPdf = async () => {
+    if (sortedRecords.length === 0) {
+      Alert.alert('Sem registros', 'Não há arquivos salvos para exportar.');
+      return;
+    }
+
+    setExportingKey('all');
+    try {
+      const sectionsHtml = sortedRecords
+        .map((item, idx) => buildSingleRecordSectionHtml(item, idx))
+        .join('\n');
+      const html = wrapReportHtml(sectionsHtml, 'Rotina na UFRA - Todos os Registros');
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+
+      if (openIsolatedWebPrint(html, 'Rotina na UFRA - Todos os Registros')) {
+        return;
+      }
+
+      const { uri } = await Print.printToFileAsync({ html });
+      if (await Sharing.isAvailableAsync()) {
+        await Sharing.shareAsync(uri, {
+          mimeType: 'application/pdf',
+          UTI: 'com.adobe.pdf',
+          dialogTitle: 'Exportar todos os registros em PDF',
+        });
+      } else {
+        Alert.alert('PDF gerado', `Arquivo salvo em: ${uri}`);
+      }
+    } catch (error) {
+      Alert.alert('Erro ao gerar PDF', 'Não foi possível exportar todos os registros em PDF.');
+    } finally {
+      setExportingKey(null);
+    }
+  };
+
+  const handleDeleteRecord = (id) => {
+    Alert.alert('Excluir arquivo', 'Deseja apagar este registro permanentemente?', [
+      { text: 'Cancelar', style: 'cancel' },
+      {
+        text: 'Excluir',
+        style: 'destructive',
+        onPress: async () => {
+          const filtered = records.filter((item) => item.id !== id);
+          await persistRecords(filtered);
+          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+        },
+      },
+    ]);
+  };
+
+  const sortedRecords = [...records].sort((a, b) => {
+    const timeA = a.timestamp || Number(a.id) || 0;
+    const timeB = b.timestamp || Number(b.id) || 0;
+    return sortOrder === 'desc' ? timeB - timeA : timeA - timeB;
+  });
+
+  // ==========================================
+  // TELA 1: AUTENTICAÇÃO
+  // ==========================================
+  if (!isAuthenticated) {
+    return (
+      <SafeAreaView style={styles.authContainer}>
+        <View style={styles.authCard}>
+          <Text style={styles.authBadge}>DIÁRIO DE CAMPO</Text>
+          <Text style={styles.authTitle}>Rotina na UFRA</Text>
+          <Text style={styles.authSubtitle}>
+            {isSettingPassword
+              ? 'Primeiro acesso ou redefinição: cadastre uma senha (letras ou dígitos) caso não use biometria.'
+              : 'Autentique-se com a sua digital ou senha para acessar os seus registros.'}
+          </Text>
+
+          <TextInput
+            style={styles.authInput}
+            placeholder={
+              isSettingPassword ? 'Crie a sua senha (mín. 4 caracteres)' : 'Digite a sua senha'
+            }
+            placeholderTextColor="#888888"
+            secureTextEntry
+            value={passwordInput}
+            onChangeText={setPasswordInput}
+            autoCapitalize="none"
+          />
+
+          <TouchableOpacity style={styles.primaryButton} onPress={handlePasswordSubmit}>
+            <Text style={styles.primaryButtonText}>
+              {isSettingPassword ? 'Salvar Senha e Entrar' : 'Entrar com Senha'}
+            </Text>
+          </TouchableOpacity>
+
+          {!isSettingPassword && biometricAvailable && (
+            <TouchableOpacity style={styles.bioButton} onPress={handleBiometricAuth}>
+              <Text style={styles.bioButtonText}>Usar Biometria / Digital</Text>
+            </TouchableOpacity>
+          )}
+
+          {!isSettingPassword && savedPassword && (
+            <TouchableOpacity style={styles.linkButton} onPress={handleResetPasswordFromLogin}>
+              <Text style={styles.linkButtonText}>Esqueci / Redefinir Senha</Text>
+            </TouchableOpacity>
+          )}
+        </View>
+      </SafeAreaView>
+    );
+  }
+
+  // ==========================================
+  // TELA 2: DIÁRIO DE CAMPO E ARQUIVOS SALVOS
+  // ==========================================
+  return (
+    <SafeAreaView style={styles.container}>
+      <View style={styles.header}>
+        <View>
+          <Text style={styles.headerTitle}>Rotina na UFRA</Text>
+          <Text style={styles.headerSubtitle}>Diário de Campo Digital</Text>
+        </View>
+        <View style={styles.headerActions}>
+          <TouchableOpacity
+            style={styles.secondaryHeaderButton}
+            onPress={() => setAboutModalVisible(true)}
+          >
+            <Text style={styles.secondaryHeaderButtonText}>Sobre</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.secondaryHeaderButton}
+            onPress={() => setChangePasswordModalVisible(true)}
+          >
+            <Text style={styles.secondaryHeaderButtonText}>Senha</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.lockButton} onPress={handleLockApp}>
+            <Text style={styles.lockButtonText}>Bloquear</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+
+      <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+        {/* NOVO REGISTRO */}
+        <View style={styles.formCard}>
+          <Text style={styles.sectionTitle}>Novo Registro</Text>
+
+          <View style={styles.photoButtonsRow}>
+            <TouchableOpacity
+              style={[styles.actionButton, styles.halfButton]}
+              onPress={handleTakePhoto}
+            >
+              <Text style={styles.actionButtonText}>
+                {photoUri ? 'Nova Foto' : 'Tirar Foto do Local'}
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[styles.actionButton, styles.galleryButton, styles.halfButton]}
+              onPress={handlePickFromGallery}
+            >
+              <Text style={styles.galleryButtonText}>Escolher da Galeria</Text>
+            </TouchableOpacity>
+          </View>
+
+          {photoUri && (
+            <TouchableOpacity activeOpacity={0.85} onPress={() => setExpandedPhotoUri(photoUri)}>
+              <Image source={{ uri: photoUri }} style={styles.previewImage} resizeMode="cover" />
+              <Text style={styles.tapHint}>Toque na foto para ampliar</Text>
+            </TouchableOpacity>
+          )}
+
+          {/* DESCRIÇÃO POR VOZ (ÁUDIO) */}
+          <Text style={styles.label}>Descrição da Foto (Gravação de Voz)</Text>
+          <TouchableOpacity
+            style={[
+              styles.voiceButton,
+              isRecordingDesc ? styles.voiceRecordingButton : null,
+            ]}
+            onPress={handleToggleDescRecording}
+          >
+            <Text style={styles.voiceButtonText}>
+              {isRecordingDesc
+                ? 'Parar Gravação de Voz'
+                : descriptionAudioUri
+                ? 'Gravar Nova Voz na Descrição'
+                : 'Gravar Voz na Descrição'}
+            </Text>
+          </TouchableOpacity>
+
+          {descriptionAudioUri && (
+            <>
+              <AudioPlayerBox uri={descriptionAudioUri} label="Áudio gravado para a descrição" />
+              <TouchableOpacity
+                style={styles.removeAudioButton}
+                onPress={() => setDescriptionAudioUri(null)}
+              >
+                <Text style={styles.removeAudioText}>Remover áudio gravado</Text>
+              </TouchableOpacity>
+            </>
+          )}
+
+          {/* LOCALIZAÇÃO */}
+          <TouchableOpacity
+            style={[styles.actionButton, styles.locationButton]}
+            onPress={handleGetLocation}
+            disabled={loadingLocation}
+          >
+            {loadingLocation ? (
+              <ActivityIndicator color="#1B5E20" />
+            ) : (
+              <Text style={styles.actionButtonText}>
+                {locationData ? 'Atualizar Localização Atual' : 'Adicionar Localização Atual'}
+              </Text>
+            )}
+          </TouchableOpacity>
+
+          {locationData && (
+            <View style={styles.locationBox}>
+              <Text style={styles.locationAddress}>{locationData.address}</Text>
+              <Text style={styles.locationCoords}>
+                Lat: {locationData.latitude} | Lon: {locationData.longitude}
+              </Text>
+            </View>
+          )}
+
+          {/* CONSIDERAÇÃO FINAL */}
+          <Text style={styles.label}>Consideração Final</Text>
+          <TextInput
+            style={[styles.input, styles.textArea]}
+            placeholder="Escreva as suas observações finais sobre a atividade..."
+            placeholderTextColor="#888888"
+            value={finalNotes}
+            onChangeText={setFinalNotes}
+            multiline
+          />
+
+          <TouchableOpacity style={styles.saveButton} onPress={handleSaveRecord}>
+            <Text style={styles.saveButtonText}>Salvar Arquivo</Text>
+          </TouchableOpacity>
+        </View>
+
+        {/* ARQUIVOS SALVOS + EXPORTAR TODOS ACIMA + ORDENAÇÃO */}
+        <View style={styles.recordsSection}>
+          <View style={styles.recordsTopRow}>
+            <Text style={styles.sectionTitle}>Arquivos Salvos ({records.length})</Text>
+            {records.length > 1 && (
+              <TouchableOpacity
+                style={styles.sortButton}
+                onPress={() => setSortOrder((prev) => (prev === 'desc' ? 'asc' : 'desc'))}
+              >
+                <Text style={styles.sortButtonText}>
+                  {sortOrder === 'desc' ? 'Mais recentes' : 'Mais antigos'}
+                </Text>
+              </TouchableOpacity>
+            )}
+          </View>
+
+          {records.length > 0 && (
+            <TouchableOpacity
+              style={styles.exportAllButton}
+              onPress={handleExportAllPdf}
+              disabled={exportingKey === 'all'}
+            >
+              <Text style={styles.exportAllButtonText}>
+                {exportingKey === 'all'
+                  ? 'Gerando PDF de Todos...'
+                  : `Exportar Todos os Arquivos em PDF (${records.length})`}
+              </Text>
+            </TouchableOpacity>
+          )}
+
+          {sortedRecords.length === 0 ? (
+            <View style={styles.emptyBox}>
+              <Text style={styles.emptyText}>Nenhum arquivo salvo ainda.</Text>
+            </View>
+          ) : (
+            sortedRecords.map((item) => (
+              <View key={item.id} style={styles.recordCard}>
+                <View style={styles.recordHeader}>
+                  <Text style={styles.recordDate}>{item.createdAt}</Text>
+                  <View style={styles.cardHeaderActions}>
+                    <TouchableOpacity onPress={() => openEditModal(item)}>
+                      <Text style={styles.editText}>Editar</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity onPress={() => handleDeleteRecord(item.id)}>
+                      <Text style={styles.deleteText}>Excluir</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+
+                {item.photoUri && (
+                  <TouchableOpacity
+                    activeOpacity={0.85}
+                    onPress={() => setExpandedPhotoUri(item.photoUri)}
+                  >
+                    <Image source={{ uri: item.photoUri }} style={styles.recordImage} />
+                    <Text style={styles.tapHint}>Toque para ampliar</Text>
+                  </TouchableOpacity>
+                )}
+
+                <Text style={styles.recordLabel}>Descrição (Voz):</Text>
+                {item.descriptionAudioUri ? (
+                  <AudioPlayerBox uri={item.descriptionAudioUri} label="Gravação da descrição" />
+                ) : (
+                  <Text style={styles.recordValue}>Sem áudio gravado</Text>
+                )}
+
+                {item.location && (
+                  <>
+                    <Text style={styles.recordLabel}>Localização:</Text>
+                    <Text style={styles.recordValue}>
+                      {item.location.address} ({item.location.latitude}, {item.location.longitude})
+                    </Text>
+                  </>
+                )}
+
+                <Text style={styles.recordLabel}>Consideração Final:</Text>
+                <Text style={styles.recordValue}>{item.finalNotes}</Text>
+
+                <TouchableOpacity
+                  style={styles.exportButton}
+                  onPress={() => handleExportSinglePdf(item)}
+                  disabled={exportingKey === `single_${item.id}`}
+                >
+                  <Text style={styles.exportButtonText}>
+                    {exportingKey === `single_${item.id}`
+                      ? 'Gerando PDF...'
+                      : 'Exportar Este Arquivo em PDF'}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            ))
+          )}
+        </View>
+      </ScrollView>
+
+      {/* MODAL 1: VISUALIZAÇÃO AMPLIADA DA FOTO */}
+      <Modal
+        visible={!!expandedPhotoUri}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setExpandedPhotoUri(null)}
+      >
+        <View style={styles.photoModalBackdrop}>
+          <TouchableOpacity
+            style={styles.closePhotoModalButton}
+            onPress={() => setExpandedPhotoUri(null)}
+          >
+            <Text style={styles.closePhotoModalText}>Fechar</Text>
+          </TouchableOpacity>
+
+          {expandedPhotoUri && (
+            <Image
+              source={{ uri: expandedPhotoUri }}
+              style={styles.expandedImage}
+              resizeMode="contain"
+            />
+          )}
+        </View>
+      </Modal>
+
+      {/* MODAL 2: ALTERAR SENHA */}
+      <Modal
+        visible={changePasswordModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setChangePasswordModalVisible(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <Text style={styles.sectionTitle}>Alterar Senha</Text>
+
+            {savedPassword && (
+              <>
+                <Text style={styles.label}>Senha Atual</Text>
+                <TextInput
+                  style={styles.input}
+                  placeholder="Digite a senha atual"
+                  placeholderTextColor="#888888"
+                  secureTextEntry
+                  value={currentPasswordInput}
+                  onChangeText={setCurrentPasswordInput}
+                  autoCapitalize="none"
+                />
+              </>
+            )}
+
+            <Text style={styles.label}>Nova Senha (mín. 4 caracteres)</Text>
+            <TextInput
+              style={styles.input}
+              placeholder="Digite a nova senha"
+              placeholderTextColor="#888888"
+              secureTextEntry
+              value={newPasswordInput}
+              onChangeText={setNewPasswordInput}
+              autoCapitalize="none"
+            />
+
+            <View style={styles.modalActionsRow}>
+              <TouchableOpacity
+                style={styles.cancelModalButton}
+                onPress={() => {
+                  setChangePasswordModalVisible(false);
+                  setCurrentPasswordInput('');
+                  setNewPasswordInput('');
+                }}
+              >
+                <Text style={styles.cancelModalButtonText}>Cancelar</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity style={styles.confirmModalButton} onPress={handleSaveChangedPassword}>
+                <Text style={styles.confirmModalButtonText}>Salvar Nova Senha</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* MODAL 3: EDITAR ARQUIVO SALVO */}
+      <Modal
+        visible={!!editingRecord}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setEditingRecord(null)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <Text style={styles.sectionTitle}>Editar Arquivo Salvo</Text>
+
+            <Text style={styles.label}>Áudio da Descrição</Text>
+            <TouchableOpacity
+              style={[
+                styles.voiceButton,
+                isRecordingEdit ? styles.voiceRecordingButton : null,
+              ]}
+              onPress={handleToggleEditRecording}
+            >
+              <Text style={styles.voiceButtonText}>
+                {isRecordingEdit ? 'Parar Gravação de Voz' : 'Gravar Novo Áudio'}
+              </Text>
+            </TouchableOpacity>
+
+            {editAudioUri && <AudioPlayerBox uri={editAudioUri} label="Áudio selecionado" />}
+
+            <Text style={styles.label}>Consideração Final</Text>
+            <TextInput
+              style={[styles.input, styles.textArea]}
+              placeholder="Atualize a consideração final..."
+              placeholderTextColor="#888888"
+              value={editFinalNotes}
+              onChangeText={setEditFinalNotes}
+              multiline
+            />
+
+            <View style={styles.modalActionsRow}>
+              <TouchableOpacity
+                style={styles.cancelModalButton}
+                onPress={() => {
+                  setIsRecordingEdit(false);
+                  setEditingRecord(null);
+                  setEditAudioUri(null);
+                  setEditFinalNotes('');
+                }}
+              >
+                <Text style={styles.cancelModalButtonText}>Cancelar</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity style={styles.confirmModalButton} onPress={handleSaveEditedRecord}>
+                <Text style={styles.confirmModalButtonText}>Salvar Alterações</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* MODAL 4: SOBRE O APP */}
+      <Modal
+        visible={aboutModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setAboutModalVisible(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <Text style={styles.sectionTitle}>Sobre o App — Rotina na UFRA</Text>
+            <Text style={styles.aboutText}>
+              Aplicativo de diário de campo desenvolvido em React Native com Expo para registrar
+              atividades acadêmicas e de campo com recursos nativos do dispositivo.
+            </Text>
+            <Text style={styles.aboutItem}>• Autenticação por biometria ou senha local</Text>
+            <Text style={styles.aboutItem}>• Captura de foto pela câmera ou galeria com zoom</Text>
+            <Text style={styles.aboutItem}>• Gravação de voz para a descrição</Text>
+            <Text style={styles.aboutItem}>• Localização atual por GPS com endereço</Text>
+            <Text style={styles.aboutItem}>• Armazenamento local, edição e exportação em PDF</Text>
+
+            <TouchableOpacity
+              style={[styles.confirmModalButton, styles.aboutCloseButton]}
+              onPress={() => setAboutModalVisible(false)}
+            >
+              <Text style={styles.confirmModalButtonText}>Fechar</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+    backgroundColor: '#F2F5F3',
+    paddingTop: Platform.OS === 'android' ? 30 : 0,
+  },
+  header: {
+    backgroundColor: '#1B5E20',
+    paddingHorizontal: 14,
+    paddingVertical: 14,
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  headerTitle: {
+    color: '#FFFFFF',
+    fontSize: 18,
+    fontWeight: 'bold',
+  },
+  headerSubtitle: {
+    color: '#C8E6C9',
+    fontSize: 11,
+  },
+  headerActions: {
+    flexDirection: 'row',
+    gap: 6,
+  },
+  secondaryHeaderButton: {
+    backgroundColor: '#388E3C',
+    paddingHorizontal: 9,
+    paddingVertical: 7,
+    borderRadius: 8,
+  },
+  secondaryHeaderButtonText: {
+    color: '#FFFFFF',
+    fontWeight: '600',
+    fontSize: 12,
+  },
+  lockButton: {
+    backgroundColor: '#2E7D32',
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 8,
+  },
+  lockButtonText: {
+    color: '#FFFFFF',
+    fontWeight: '600',
+    fontSize: 12,
+  },
+  scrollContent: {
+    padding: 16,
+    paddingBottom: 40,
+  },
+  formCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 14,
+    padding: 16,
+    marginBottom: 20,
+    elevation: 2,
+    shadowColor: '#000000',
+    shadowOpacity: 0.08,
+    shadowRadius: 6,
+  },
+  sectionTitle: {
+    fontSize: 18,
+    fontWeight: 'bold',
+    color: '#1B5E20',
+    marginBottom: 10,
+  },
+  photoButtonsRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginBottom: 8,
+  },
+  halfButton: {
+    flex: 1,
+    marginBottom: 4,
+    paddingHorizontal: 8,
+  },
+  actionButton: {
+    backgroundColor: '#E8F5E9',
+    borderWidth: 1,
+    borderColor: '#A5D6A7',
+    paddingVertical: 12,
+    borderRadius: 10,
+    alignItems: 'center',
+    marginBottom: 12,
+  },
+  galleryButton: {
+    backgroundColor: '#E3F2FD',
+    borderColor: '#90CAF9',
+  },
+  locationButton: {
+    marginTop: 10,
+  },
+  actionButtonText: {
+    color: '#1B5E20',
+    fontWeight: '700',
+    fontSize: 14,
+    textAlign: 'center',
+  },
+  galleryButtonText: {
+    color: '#1565C0',
+    fontWeight: '700',
+    fontSize: 14,
+    textAlign: 'center',
+  },
+  previewImage: {
+    width: '100%',
+    height: 190,
+    borderRadius: 10,
+    marginTop: 4,
+    marginBottom: 4,
+  },
+  tapHint: {
+    fontSize: 12,
+    color: '#666666',
+    textAlign: 'center',
+    marginBottom: 10,
+  },
+  voiceButton: {
+    backgroundColor: '#FFF3E0',
+    borderWidth: 1,
+    borderColor: '#FFB74D',
+    paddingVertical: 12,
+    borderRadius: 10,
+    alignItems: 'center',
+    marginBottom: 8,
+  },
+  voiceRecordingButton: {
+    backgroundColor: '#FFEBEE',
+    borderColor: '#EF5350',
+  },
+  voiceButtonText: {
+    color: '#E65100',
+    fontWeight: '700',
+    fontSize: 14,
+  },
+  audioBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#F4F8F5',
+    borderWidth: 1,
+    borderColor: '#C8E6C9',
+    borderRadius: 10,
+    padding: 10,
+    marginBottom: 8,
+    gap: 10,
+  },
+  playButton: {
+    backgroundColor: '#1B5E20',
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 8,
+  },
+  playButtonText: {
+    color: '#FFFFFF',
+    fontWeight: '700',
+    fontSize: 13,
+  },
+  audioInfo: {
+    flex: 1,
+  },
+  audioLabel: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#1B5E20',
+  },
+  audioMeta: {
+    fontSize: 12,
+    color: '#555555',
+  },
+  removeAudioButton: {
+    alignSelf: 'flex-end',
+    marginBottom: 8,
+  },
+  removeAudioText: {
+    fontSize: 12,
+    color: '#C62828',
+    fontWeight: '600',
+  },
+  label: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: '#333333',
+    marginBottom: 6,
+  },
+  input: {
+    backgroundColor: '#F9FBF9',
+    borderWidth: 1,
+    borderColor: '#D0DDD2',
+    borderRadius: 10,
+    padding: 12,
+    fontSize: 15,
+    color: '#222222',
+    marginBottom: 10,
+  },
+  textArea: {
+    minHeight: 75,
+    textAlignVertical: 'top',
+  },
+  locationBox: {
+    backgroundColor: '#F1F8E9',
+    padding: 10,
+    borderRadius: 8,
+    marginBottom: 12,
+    borderLeftWidth: 4,
+    borderLeftColor: '#43A047',
+  },
+  locationAddress: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#1B5E20',
+  },
+  locationCoords: {
+    fontSize: 12,
+    color: '#555555',
+    marginTop: 2,
+  },
+  saveButton: {
+    backgroundColor: '#1B5E20',
+    paddingVertical: 14,
+    borderRadius: 10,
+    alignItems: 'center',
+    marginTop: 6,
+  },
+  saveButtonText: {
+    color: '#FFFFFF',
+    fontSize: 16,
+    fontWeight: 'bold',
+  },
+  recordsSection: {
+    marginTop: 4,
+  },
+  recordsTopRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 10,
+  },
+  sortButton: {
+    backgroundColor: '#E8F5E9',
+    borderWidth: 1,
+    borderColor: '#A5D6A7',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  sortButtonText: {
+    color: '#1B5E20',
+    fontWeight: '700',
+    fontSize: 12,
+  },
+  exportAllButton: {
+    backgroundColor: '#1B5E20',
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    borderRadius: 10,
+    alignItems: 'center',
+    marginBottom: 14,
+  },
+  exportAllButtonText: {
+    color: '#FFFFFF',
+    fontWeight: '700',
+    fontSize: 14,
+  },
+  emptyBox: {
+    backgroundColor: '#FFFFFF',
+    padding: 24,
+    borderRadius: 12,
+    alignItems: 'center',
+  },
+  emptyText: {
+    color: '#777777',
+    fontSize: 14,
+  },
+  recordCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 14,
+    padding: 15,
+    marginBottom: 14,
+    elevation: 2,
+    shadowColor: '#000000',
+    shadowOpacity: 0.06,
+    shadowRadius: 4,
+  },
+  recordHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: '#EEEEEE',
+    paddingBottom: 6,
+  },
+  recordDate: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#2E7D32',
+  },
+  cardHeaderActions: {
+    flexDirection: 'row',
+    gap: 14,
+  },
+  editText: {
+    color: '#1565C0',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  deleteText: {
+    color: '#C62828',
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  recordImage: {
+    width: '100%',
+    height: 160,
+    borderRadius: 8,
+    marginBottom: 4,
+  },
+  recordLabel: {
+    fontSize: 12,
+    fontWeight: 'bold',
+    color: '#666666',
+    marginTop: 6,
+    marginBottom: 2,
+  },
+  recordValue: {
+    fontSize: 14,
+    color: '#222222',
+    marginBottom: 4,
+  },
+  exportButton: {
+    backgroundColor: '#E3F2FD',
+    borderWidth: 1,
+    borderColor: '#90CAF9',
+    paddingVertical: 11,
+    borderRadius: 8,
+    alignItems: 'center',
+    marginTop: 10,
+  },
+  exportButtonText: {
+    color: '#1565C0',
+    fontWeight: '700',
+    fontSize: 14,
+  },
+  authContainer: {
+    flex: 1,
+    backgroundColor: '#1B5E20',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  authCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    padding: 24,
+    elevation: 4,
+  },
+  authBadge: {
+    color: '#2E7D32',
+    fontWeight: 'bold',
+    fontSize: 12,
+    letterSpacing: 1,
+    marginBottom: 4,
+  },
+  authTitle: {
+    fontSize: 26,
+    fontWeight: 'bold',
+    color: '#1B5E20',
+    marginBottom: 8,
+  },
+  authSubtitle: {
+    fontSize: 14,
+    color: '#555555',
+    marginBottom: 18,
+    lineHeight: 20,
+  },
+  authInput: {
+    backgroundColor: '#F5F7F5',
+    borderWidth: 1,
+    borderColor: '#CCCCCC',
+    borderRadius: 10,
+    padding: 13,
+    fontSize: 16,
+    marginBottom: 14,
+  },
+  primaryButton: {
+    backgroundColor: '#1B5E20',
+    paddingVertical: 14,
+    borderRadius: 10,
+    alignItems: 'center',
+  },
+  primaryButtonText: {
+    color: '#FFFFFF',
+    fontWeight: 'bold',
+    fontSize: 16,
+  },
+  bioButton: {
+    marginTop: 12,
+    paddingVertical: 13,
+    borderRadius: 10,
+    borderWidth: 1.5,
+    borderColor: '#1B5E20',
+    alignItems: 'center',
+  },
+  bioButtonText: {
+    color: '#1B5E20',
+    fontWeight: '700',
+    fontSize: 15,
+  },
+  linkButton: {
+    marginTop: 14,
+    alignItems: 'center',
+    paddingVertical: 6,
+  },
+  linkButtonText: {
+    color: '#2E7D32',
+    fontWeight: '600',
+    fontSize: 14,
+    textDecorationLine: 'underline',
+  },
+  photoModalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.94)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 16,
+  },
+  closePhotoModalButton: {
+    position: 'absolute',
+    top: 48,
+    right: 20,
+    backgroundColor: 'rgba(255, 255, 255, 0.2)',
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    borderRadius: 8,
+    zIndex: 10,
+  },
+  closePhotoModalText: {
+    color: '#FFFFFF',
+    fontWeight: 'bold',
+    fontSize: 15,
+  },
+  expandedImage: {
+    width: '100%',
+    height: '78%',
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.5)',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  modalCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 14,
+    padding: 20,
+    elevation: 5,
+  },
+  modalActionsRow: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: 10,
+    marginTop: 8,
+  },
+  cancelModalButton: {
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    borderRadius: 8,
+    backgroundColor: '#EEEEEE',
+  },
+  cancelModalButtonText: {
+    color: '#333333',
+    fontWeight: '600',
+  },
+  confirmModalButton: {
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    borderRadius: 8,
+    backgroundColor: '#1B5E20',
+  },
+  confirmModalButtonText: {
+    color: '#FFFFFF',
+    fontWeight: 'bold',
+  },
+  aboutText: {
+    fontSize: 14,
+    color: '#333333',
+    lineHeight: 20,
+    marginBottom: 12,
+  },
+  aboutItem: {
+    fontSize: 14,
+    color: '#222222',
+    marginBottom: 6,
+  },
+  aboutCloseButton: {
+    marginTop: 14,
+    alignItems: 'center',
+  },
+});
